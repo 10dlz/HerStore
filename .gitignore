@@ -1,0 +1,7 @@
+build/classes/
+build/compiled_res/
+build/dex/
+build/gen/
+build/unaligned.apk
+build/aligned.apk
+herstore.jks

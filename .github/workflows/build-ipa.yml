@@ -1,0 +1,47 @@
+name: Build HerStore iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile iOS arm64 binary & build IPA
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p Payload/HerStore.app
+
+          swiftc \
+            -O \
+            -target arm64-apple-ios15.0 \
+            -sdk "$SDK" \
+            -framework UIKit \
+            -framework WebKit \
+            ios/HerStoreApp.swift \
+            -o Payload/HerStore.app/HerStore
+
+          cp ios/Info.plist Payload/HerStore.app/Info.plist
+          sips -z 120 120 ios/icon_1024.png --out Payload/HerStore.app/AppIcon60x60@2x.png
+          sips -z 180 180 ios/icon_1024.png --out Payload/HerStore.app/AppIcon60x60@3x.png
+          printf "APPL????" > Payload/HerStore.app/PkgInfo
+
+          codesign --force --sign - Payload/HerStore.app || true
+          zip -qry HerStore.ipa Payload
+
+      - name: Upload HerStore.ipa to Release v1.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: HerStore v1.0
+          files: |
+            HerStore.ipa
+            build/HerStore.apk
