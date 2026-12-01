@@ -2,11 +2,11 @@ name: Build HerStore iOS IPA
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, codex/native-v2-20261201 ]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-ipa:
@@ -26,7 +26,10 @@ jobs:
             -target arm64-apple-ios15.0 \
             -sdk "$SDK" \
             -framework UIKit \
-            -framework WebKit \
+            -swift-version 5 \
+            -framework Security \
+            -framework CryptoKit \
+            -framework PhotosUI \
             ios/HerStoreApp.swift \
             -o Payload/HerStore.app/HerStore
 
@@ -35,14 +38,12 @@ jobs:
           sips -z 180 180 ios/icon_1024.png --out Payload/HerStore.app/AppIcon60x60@3x.png
           printf "APPL????" > Payload/HerStore.app/PkgInfo
 
-          codesign --force --sign - Payload/HerStore.app || true
+          codesign --force --sign - Payload/HerStore.app
           zip -qry HerStore.ipa Payload
 
-      - name: Upload HerStore.ipa to Release v1.0
-        uses: softprops/action-gh-release@v2
+      - name: Save unsigned IPA for verification and sideload signing
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: v1.0
-          name: HerStore v1.0
-          files: |
-            HerStore.ipa
-            build/HerStore.apk
+          name: HerStore-2.0-unsigned-ipa
+          path: HerStore.ipa
+          retention-days: 14

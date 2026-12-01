@@ -5,3 +5,4 @@ build/gen/
 build/unaligned.apk
 build/aligned.apk
 herstore.jks
+build_v2/
