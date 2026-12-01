@@ -227,6 +227,7 @@ class ChatCell: UITableViewCell {
 class ChatView: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextViewDelegate, PHPickerViewControllerDelegate {
     let peer: String; let table = UITableView(frame: .zero, style: .plain), input = UITextView(), status = label("", size: 12), attachment = label("", size: 12)
     private var messages: [Object] = [], state: Object = [:], photo: Object?, replyTo: String?, messageID = UUID().uuidString, timer: Timer?, loading = false, sending = false, lastTyping = Date.distantPast
+    private var photoCache: [String: UIImage] = [:], lastRead = 0
     private var sendButton: UIButton!, photoButton: UIButton!
     init(peer: String) { self.peer = peer; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
@@ -255,7 +256,7 @@ class ChatView: UIViewController, UITableViewDataSource, UITableViewDelegate, UI
             if oldCount == 0 || (messages.count > oldCount && before == nil) { if !messages.isEmpty { table.scrollToRow(at: IndexPath(row: messages.count - 1, section: 0), at: .bottom, animated: false) } }
             navigationItem.leftItemsSupplementBackButton = true
             if result["hasOlder"] as? Bool == true { navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Ранее", style: .plain, target: self, action: #selector(older)) }
-            if let sequence = result["sequence"] as? Int, sequence > 0 { _ = try? await API.shared.call("/api/messages", ["action": "read", "peer": peer, "sequence": sequence]) }
+            if let sequence = result["sequence"] as? Int, sequence > lastRead { do { _ = try await API.shared.call("/api/messages", ["action": "read", "peer": peer, "sequence": sequence]); lastRead = sequence } catch {} }
         } catch { showError(error) } }
     }
     @objc private func older() { if let sequence = messages.first?["sequence"] as? Int { load(before: sequence) } }
@@ -294,7 +295,10 @@ class ChatView: UIViewController, UITableViewDataSource, UITableViewDelegate, UI
         let reply = message["reply"] as? Object; cell.quote.isHidden = reply == nil; cell.quote.text = "Ответ: " + (reply?["text"] as? String ?? "Фотография")
         let date = Date(timeIntervalSince1970: (message["ts"] as? Double ?? 0) / 1000), formatter = DateFormatter(); formatter.dateFormat = "HH:mm"; cell.stamp.text = formatter.string(from: date) + ((message["mine"] as? Bool == true && (message["sequence"] as? Int ?? 0) <= (state["peerReadSequence"] as? Int ?? 0)) ? " · Прочитано" : "")
         cell.photo.isHidden = message["image"] == nil; cell.photo.image = nil; cell.accessibilityIdentifier = id
-        if message["image"] != nil { Task { do { let result = try await API.shared.call(self.path("&image=" + id)); if cell.accessibilityIdentifier == id, let source = (result["image"] as? Object)?["data"] as? String, let encoded = source.split(separator: ",", maxSplits: 1).last, let data = Data(base64Encoded: String(encoded)) { cell.photo.image = UIImage(data: data) } } catch {} } }
+        if message["image"] != nil {
+            if let cached = photoCache[id] { cell.photo.image = cached }
+            else { Task { do { let result = try await API.shared.call(self.path("&image=" + id)); if let source = (result["image"] as? Object)?["data"] as? String, let encoded = source.split(separator: ",", maxSplits: 1).last, let data = Data(base64Encoded: String(encoded)), let image = UIImage(data: data) { photoCache[id] = image; if cell.accessibilityIdentifier == id { cell.photo.image = image } } } catch {} } }
+        }
         return cell
     }
     func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) { replyTo = messages[path.row]["id"] as? String; messageID = UUID().uuidString; updateStatus(); input.becomeFirstResponder() }
