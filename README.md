@@ -2,8 +2,8 @@
 
 Официальное приложение каталога **HerStore** (`https://herstore.pages.dev`) от `@dlz10` для Android и iOS.
 
-- **Android 2.0:** `HerStore.apk` (Android 7.0+, Java / Android SDK).
-- **iOS 2.0:** `HerStore.ipa` (iOS 15.0+, Swift / UIKit). IPA требует собственной подписи через AltStore / SideStore; это не App Store / TestFlight-сборка.
+- **Android 2.0.1:** `HerStore.apk` (Android 7.0+, Java / Android SDK).
+- **iOS 2.0.1:** `HerStore.ipa` (iOS 15.0+, Swift / UIKit). IPA требует собственной подписи через AltStore / SideStore; это не App Store / TestFlight-сборка.
 
 Приложения используют собственные экраны, без WebView / WKWebView. Вход открывает системный браузер: существующий профиль HerStore подтверждает подключение, новый пользователь сначала регистрируется на сайте. Одноразовый код возвращается через `herstore://auth`; PKCE и проверка state связывают его с исходным устройством. Пароли и токены доступа не передаются в URL.
 
@@ -13,6 +13,6 @@ Android хранит ключи сеанса через AndroidKeyStore, iOS —
 
 ## Сборка и проверка
 
-Android собирается существующим `build_herstore.py` с локальной исходной подписью. Не добавляйте keystore, пароли и резервные архивы в сайт или релизы. APK версии 2.0 сохраняет пакет `xyz.dlz10.herstore` и versionCode 2.
+Android собирается существующим `build_herstore.py` с локальной исходной подписью. Не добавляйте keystore, пароли и резервные архивы в сайт или релизы. APK версии 2.0.1 сохраняет пакет `xyz.dlz10.herstore` и использует versionCode 3.
 
 iOS собирается workflow `.github/workflows/build-ipa.yml` на macOS. Результат — IPA для последующего подписания владельцем устройства. Сборки проверены компиляцией и анализом пакетов; проверка на физических телефонах ещё необходима.

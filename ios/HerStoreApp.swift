@@ -310,7 +310,7 @@ class AccountView: UITableViewController {
     override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); Task { do { user = await API.shared.user(); let data = try await API.shared.call("/api/store"); preferences = data["preferences"] as? Object ?? [:]; let devices = try await API.shared.call("/api/app-auth"); sessions = devices["sessions"] as? [Object] ?? []; tableView.reloadData() } catch { showError(error) } } }
     override func numberOfSections(in tableView: UITableView) -> Int { 2 }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { section == 0 ? 5 : sessions.count }
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? { section == 0 ? "HerStore 2.0" : "Приложения с доступом" }
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? { section == 0 ? "HerStore 2.0.1" : "Приложения с доступом" }
     override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
         if path.section == 1 { let session = sessions[path.row]; cell.textLabel?.text = session["device"] as? String; cell.detailTextLabel?.text = session["current"] as? Bool == true ? "Это устройство" : "Нажмите, чтобы отключить" }

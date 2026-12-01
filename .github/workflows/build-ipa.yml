@@ -44,6 +44,6 @@ jobs:
       - name: Save unsigned IPA for verification and sideload signing
         uses: actions/upload-artifact@v4
         with:
-          name: HerStore-2.0-unsigned-ipa
+          name: HerStore-2.0.1-unsigned-ipa
           path: HerStore.ipa
           retention-days: 14
