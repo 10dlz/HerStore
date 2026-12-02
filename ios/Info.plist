@@ -21,15 +21,32 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.0.1</string>
+	<string>2.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>4</string>
 	<key>CFBundleURLTypes</key>
-	<array><dict><key>CFBundleURLName</key><string>xyz.dlz10.herstore.auth</string><key>CFBundleURLSchemes</key><array><string>herstore</string></array></dict></array>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>xyz.dlz10.herstore.auth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>herstore</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>hermax</string>
+		<string>hertok</string>
+		<string>tg</string>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
 	<string>15.0</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Для отправки фотографий в личных сообщениях и выбора аватара профиля</string>
 	<key>UIDeviceFamily</key>
 	<array>
 		<integer>1</integer>

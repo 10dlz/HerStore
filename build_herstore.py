@@ -9,7 +9,7 @@ d8 = os.path.join(bt, "d8.bat")
 zipalign = os.path.join(bt, "zipalign.exe")
 apksigner = os.path.join(bt, "apksigner.bat")
 
-build_dir = os.path.join(root, "build")
+build_dir = os.path.join(root, "build_v2")
 compiled_res = os.path.join(build_dir, "compiled_res")
 classes_dir = os.path.join(build_dir, "classes")
 gen_dir = os.path.join(build_dir, "gen")

@@ -1,328 +1,870 @@
 import UIKit
-import Security
 import CryptoKit
-import PhotosUI
-
-typealias Object = [String: Any]
-let home = "https://herstore.pages.dev"
-
-enum Vault {
-    static func read(_ key: String) -> Object {
-        let query: Object = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "xyz.dlz10.herstore.v2", kSecAttrAccount as String: key, kSecReturnData as String: true]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data,
-              let value = try? JSONSerialization.jsonObject(with: data) as? Object else { return [:] }
-        return value
-    }
-    static func write(_ key: String, _ value: Object) throws {
-        let query: Object = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "xyz.dlz10.herstore.v2", kSecAttrAccount as String: key]
-        let data = try JSONSerialization.data(withJSONObject: value)
-        let attributes: Object = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
-        let updated = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updated == errSecItemNotFound {
-            var insert = query; attributes.forEach { insert[$0.key] = $0.value }
-            guard SecItemAdd(insert as CFDictionary, nil) == errSecSuccess else { throw APIError("Не удалось сохранить защищённый сеанс") }
-        } else if updated != errSecSuccess { throw APIError("Не удалось обновить защищённый сеанс") }
-    }
-    static func remove(_ key: String) {
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "xyz.dlz10.herstore.v2", kSecAttrAccount as String: key] as CFDictionary)
-    }
-}
-struct APIError: LocalizedError {
-    let message: String; var status = 0
-    init(_ message: String, _ status: Int = 0) { self.message = message; self.status = status }
-    var errorDescription: String? { message }
-}
-actor API {
-    static let shared = API()
-    private var session = Vault.read("session")
-    private var refreshTask: Task<Object, Error>?
-    func user() -> Object { session["user"] as? Object ?? [:] }
-    func sessionID() -> String { session["sessionId"] as? String ?? "" }
-    func loggedIn() -> Bool { (session["accessToken"] as? String ?? "").hasPrefix("HS1.") }
-    func save(_ value: Object) throws { try Vault.write("session", value); session = value }
-    func clear() { session = [:]; Vault.remove("session"); Vault.remove("flow") }
-    private func request(_ path: String, _ body: Object?, token: String?) async throws -> Object {
-        guard path.hasPrefix("/api/"), let url = URL(string: home + path) else { throw APIError("Некорректный адрес") }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
-        if let body = body { request.httpMethod = "POST"; request.httpBody = try JSONSerialization.data(withJSONObject: body); request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard data.count < 2_500_000, let http = response as? HTTPURLResponse,
-              let value = try JSONSerialization.jsonObject(with: data) as? Object else { throw APIError("Некорректный ответ сервера") }
-        guard http.statusCode < 400, value["ok"] as? Bool == true else { throw APIError(value["error"] as? String ?? "Ошибка запроса", http.statusCode) }
-        return value
-    }
-    private func refresh() async throws {
-        let token = session["refreshToken"] as? String ?? ""
-        guard !token.isEmpty else { throw APIError("Войдите через браузер", 401) }
-        if let running = refreshTask { _ = try await running.value; return }
-        let current = session
-        let task = Task { () throws -> Object in
-            let result = try await self.request("/api/app-auth", ["action": "refresh", "refreshToken": token], token: nil)
-            var next = current
-            for key in ["accessToken", "refreshToken", "expiresAt"] { next[key] = result[key] }
-            try self.save(next)
-            return result
-        }
-        refreshTask = task
-        defer { refreshTask = nil }
-        do {
-            _ = try await task.value
-        } catch { if (error as? APIError)?.status == 401 { clear() }; throw error }
-    }
-    func call(_ path: String, _ body: Object? = nil, authenticated: Bool = true) async throws -> Object {
-        if authenticated, (session["expiresAt"] as? Double ?? 0) < Date().timeIntervalSince1970 * 1000 + 30_000 { try await refresh() }
-        do { return try await request(path, body, token: authenticated ? session["accessToken"] as? String : nil) }
-        catch { if authenticated, (error as? APIError)?.status == 401 { try await refresh(); return try await request(path, body, token: session["accessToken"] as? String) }; throw error }
-    }
-}
-func randomSecret() throws -> String {
-    var bytes = [UInt8](repeating: 0, count: 32)
-    guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { throw APIError("Не удалось создать запрос входа") }
-    return base64URL(Data(bytes))
-}
-func base64URL(_ data: Data) -> String { data.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") }
-func label(_ text: String, size: CGFloat = 16, bold: Bool = false) -> UILabel {
-    let view = UILabel(); view.text = text; view.numberOfLines = 0; view.font = bold ? .boldSystemFont(ofSize: size) : .systemFont(ofSize: size); view.adjustsFontForContentSizeCategory = true; return view
-}
-func action(_ title: String, symbol: String? = nil, handler: @escaping () -> Void) -> UIButton {
-    let button = UIButton(type: .system); var config = UIButton.Configuration.tinted(); config.title = title; config.cornerStyle = .large
-    if let symbol = symbol { config.image = UIImage(systemName: symbol); config.imagePadding = 8 }
-    button.configuration = config; button.addAction(UIAction { _ in handler() }, for: .touchUpInside); return button
-}
-extension UIViewController {
-    func showError(_ error: Error) {
-        let alert = UIAlertController(title: "HerStore", message: error.localizedDescription, preferredStyle: .alert); alert.addAction(UIAlertAction(title: "Закрыть", style: .cancel)); present(alert, animated: true)
-    }
-    func web(_ address: String) { if let url = URL(string: address), url.scheme == "https" { UIApplication.shared.open(url) } }
-}
 
 @main
 class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
+
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-        let window = UIWindow(frame: UIScreen.main.bounds); window.tintColor = UIColor(red: 0.48, green: 0.34, blue: 0.67, alpha: 1); window.overrideUserInterfaceStyle = [UIUserInterfaceStyle.unspecified, .light, .dark][min(2,max(0,UserDefaults.standard.integer(forKey: "theme")))]; window.rootViewController = UINavigationController(rootViewController: WelcomeView()); window.makeKeyAndVisible(); self.window = window
-        Task { if await API.shared.loggedIn() { do { _ = try await API.shared.call("/api/store"); self.showStore() } catch { if (error as? APIError)?.status != 401 { self.showStore() } } } }
-        if let url = options?[.url] as? URL { finish(url) }
+        let w = UIWindow(frame: UIScreen.main.bounds)
+        w.tintColor = ThemeSpec.accent
+        w.overrideUserInterfaceStyle = ThemeSpec.uiStyle
+        w.rootViewController = StoreTabs()
+        w.makeKeyAndVisible()
+        self.window = w
+
+        Task {
+            if await API.shared.loggedIn() {
+                do { _ = try await API.shared.call("/api/store") }
+                catch { if (error as? APIError)?.status == 401 { NotificationCenter.default.post(name: .herstoreSessionChanged, object: nil) } }
+            }
+        }
+        if let url = options?[.url] as? URL { handle(url) }
         return true
     }
-    func showStore() { window?.rootViewController = StoreTabs() }
-    func showLogin() { window?.rootViewController = UINavigationController(rootViewController: WelcomeView()) }
-    func application(_ application: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool { finish(url); return true }
-    private func finish(_ url: URL) {
-        guard url.scheme == "herstore", url.host == "auth", let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return }
+
+    func application(_ application: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        handle(url)
+        return true
+    }
+
+    private func handle(_ url: URL) {
+        guard url.scheme == "herstore" else { return }
+        if url.host == "redeem", let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+           let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty {
+            if let tabs = window?.rootViewController as? StoreTabs {
+                tabs.openRedeem(code: code)
+            }
+            return
+        }
+        guard url.host == "auth", let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return }
         let values = Dictionary(query.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
         let flow = Vault.read("flow")
-        guard let id = values["id"], let code = values["code"], let state = values["state"], id == flow["id"] as? String, state == flow["state"] as? String,
-              Date().timeIntervalSince1970 - (flow["createdAt"] as? Double ?? 0) < 360 else { window?.rootViewController?.showError(APIError("Запрос входа не совпал. Начните заново.")); return }
+        guard let id = values["id"], let code = values["code"], let state = values["state"],
+              id == flow["id"] as? String, state == flow["state"] as? String,
+              Date().timeIntervalSince1970 - (flow["createdAt"] as? Double ?? 0) < 360 else {
+            window?.rootViewController?.showError(APIError("Запрос входа не совпал или истёк."))
+            return
+        }
         Task {
-            do { let result = try await API.shared.call("/api/app-auth", ["action": "exchange", "id": id, "code": code, "verifier": flow["verifier"] as? String ?? ""], authenticated: false); try await API.shared.save(result); Vault.remove("flow"); self.showStore() }
-            catch { window?.rootViewController?.showError(error) }
+            do {
+                let res = try await API.shared.call("/api/app-auth", [
+                    "action": "exchange",
+                    "id": id,
+                    "code": code,
+                    "verifier": flow["verifier"] as? String ?? ""
+                ], authenticated: false)
+                try await API.shared.save(res)
+                Vault.remove("flow")
+                NotificationCenter.default.post(name: .herstoreSessionChanged, object: nil)
+            } catch {
+                window?.rootViewController?.showError(error)
+            }
         }
     }
 }
-class WelcomeView: UIViewController {
-    override func viewDidLoad() {
-        super.viewDidLoad(); title = "HerStore"; view.backgroundColor = .systemGroupedBackground
-        let stack = UIStackView(arrangedSubviews: [label("Твои приложения.\nОдин профиль.", size: 31, bold: true), label("Каталог, обновления и личные сообщения. Войдите через системный браузер — профиль с сайта будет доступен и в приложении."), action("Войти через браузер", symbol: "arrow.up.right.square") { [weak self] in self?.begin() }, action("Конфиденциальность") { [weak self] in self?.web(home + "/#privacy") }]); stack.axis = .vertical; stack.spacing = 22; stack.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(stack)
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24), stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24), stack.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor)])
-    }
-    private func begin() {
-        Task { do {
-            let verifier = try randomSecret(), state = try randomSecret(), challenge = base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
-            let result = try await API.shared.call("/api/app-auth", ["action": "begin", "challenge": challenge, "state": state, "device": "iPhone · " + UIDevice.current.model], authenticated: false)
-            guard let id = result["id"] as? String, let address = result["url"] as? String else { throw APIError("Некорректный запрос входа") }
-            try Vault.write("flow", ["id": id, "state": state, "verifier": verifier, "createdAt": Date().timeIntervalSince1970]); web(address)
-        } catch { showError(error) } }
-    }
-}
+
 class StoreTabs: UITabBarController {
+    private let badgesVC = BadgesView()
+    private let inboxNav = UINavigationController(rootViewController: InboxView())
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        let catalog = UINavigationController(rootViewController: CatalogView()), inbox = UINavigationController(rootViewController: InboxView()), account = UINavigationController(rootViewController: AccountView())
-        catalog.tabBarItem = UITabBarItem(title: "Каталог", image: UIImage(systemName: "square.grid.2x2"), tag: 0)
-        inbox.tabBarItem = UITabBarItem(title: "Сообщения", image: UIImage(systemName: "bubble.left.and.bubble.right"), tag: 1)
-        account.tabBarItem = UITabBarItem(title: "Аккаунт", image: UIImage(systemName: "person.crop.circle"), tag: 2)
-        viewControllers = [catalog, inbox, account]
+        let catalog = UINavigationController(rootViewController: CatalogView())
+        let badges = UINavigationController(rootViewController: badgesVC)
+        let account = UINavigationController(rootViewController: AccountView())
+
+        catalog.tabBarItem = UITabBarItem(title: "Каталог", image: UIImage(systemName: "square.grid.2x2.fill"), tag: 0)
+        badges.tabBarItem = UITabBarItem(title: "Коды", image: UIImage(systemName: "sparkles"), tag: 1)
+        inboxNav.tabBarItem = UITabBarItem(title: "Чаты", image: UIImage(systemName: "bubble.left.and.bubble.right.fill"), tag: 2)
+        account.tabBarItem = UITabBarItem(title: "Профиль", image: UIImage(systemName: "person.crop.circle"), tag: 3)
+
+        viewControllers = [catalog, badges, inboxNav, account]
+        NotificationCenter.default.addObserver(self, selector: #selector(onUnread(_:)), name: .herstoreUnreadChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(onTheme), name: .herstoreThemeChanged, object: nil)
+        onTheme()
+    }
+
+    func openRedeem(code: String) {
+        selectedIndex = 1
+        badgesVC.loadViewIfNeeded()
+        badgesVC.inspectRedeem(code: code)
+    }
+
+    @objc private func onUnread(_ note: Notification) {
+        let count = note.userInfo?["count"] as? Int ?? 0
+        inboxNav.tabBarItem.badgeValue = count > 0 ? (count > 99 ? "99+" : "\(count)") : nil
+    }
+
+    @objc private func onTheme() {
+        tabBar.tintColor = ThemeSpec.accent
+        tabBar.backgroundColor = ThemeSpec.surface
     }
 }
-class CatalogView: UITableViewController, UISearchResultsUpdating {
-    var apps: [Object] = []; var filtered: [Object] = []; private let search = UISearchController(searchResultsController: nil)
+
+class CatalogView: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchResultsUpdating {
+    private let table = UITableView(frame: .zero, style: .plain)
+    private let search = UISearchController(searchResultsController: nil)
+    private let categorySeg = UISegmentedControl(items: ["Все", "Чаты", "Медиа", "Лаунчер"])
+    private let heroCard = UIView()
+    private let heroGrad = CAGradientLayer()
+    private let heroTitle = makeLabel("HerMax", size: 22, weight: .bold, color: .white)
+    private let heroSub = makeLabel("", size: 13.5, color: UIColor.white.withAlphaComponent(0.9))
+    private let heroIcon = UIImageView()
+    private var featuredApp: Object?
+
+    private var apps: [Object] = []
+    private var filtered: [Object] = []
+    private var nativeInfo: Object = [:]
+    private let catMap = ["all", "messenger", "media", "system"]
+
     override func viewDidLoad() {
-        super.viewDidLoad(); title = "HerStore"; tableView.backgroundColor = .systemGroupedBackground; navigationController?.navigationBar.prefersLargeTitles = true
-        search.searchResultsUpdater = self; search.obscuresBackgroundDuringPresentation = false; search.searchBar.placeholder = "Поиск в каталоге"; navigationItem.searchController = search
-        refreshControl = UIRefreshControl(); refreshControl?.addTarget(self, action: #selector(load), for: .valueChanged)
-        if let data = UserDefaults.standard.data(forKey: "catalog"), let cached = try? JSONSerialization.jsonObject(with: data) as? [Object] { apps = cached; filtered = cached }
+        super.viewDidLoad()
+        title = "HerStore"
+        navigationController?.navigationBar.prefersLargeTitles = true
+        NotificationCenter.default.addObserver(self, selector: #selector(applyTheme), name: .herstoreThemeChanged, object: nil)
+
+        search.searchResultsUpdater = self
+        search.obscuresBackgroundDuringPresentation = false
+        search.searchBar.placeholder = "Поиск приложений"
+        navigationItem.searchController = search
+
+        if let data = UserDefaults.standard.data(forKey: "catalog_v2"),
+           let cached = try? JSONSerialization.jsonObject(with: data) as? [Object] {
+            apps = cached
+        }
+
+        setupTable()
+        applyTheme()
         load()
     }
-    @objc func load() { Task { defer { refreshControl?.endRefreshing() }; do {
-        let result = try await API.shared.call("/api/store?catalog=1", authenticated: false); apps = result["apps"] as? [Object] ?? []; UserDefaults.standard.set(try JSONSerialization.data(withJSONObject: apps), forKey: "catalog"); updateSearchResults(for: search)
-        let settings = try await API.shared.call("/api/store"), prefs = settings["preferences"] as? Object ?? [:], subscriptions = prefs["subscriptions"] as? [String] ?? []
+
+    private func setupTable() {
+        let header = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 222))
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        heroCard.layer.cornerRadius = 24
+        heroCard.clipsToBounds = true
+        heroGrad.startPoint = CGPoint(x: 0, y: 0)
+        heroGrad.endPoint = CGPoint(x: 1, y: 1)
+        heroCard.layer.insertSublayer(heroGrad, at: 0)
+
+        heroIcon.contentMode = .scaleAspectFit
+        heroIcon.translatesAutoresizingMaskIntoConstraints = false
+        heroIcon.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        heroIcon.heightAnchor.constraint(equalToConstant: 56).isActive = true
+
+        let hText = UIStackView(arrangedSubviews: [makeLabel("РЕКОМЕНДУЕМ", size: 11, weight: .bold, color: UIColor.white.withAlphaComponent(0.78)), heroTitle, heroSub])
+        hText.axis = .vertical
+        hText.spacing = 3
+
+        let hRow = UIStackView(arrangedSubviews: [heroIcon, hText])
+        hRow.spacing = 14
+        hRow.alignment = .center
+        hRow.translatesAutoresizingMaskIntoConstraints = false
+        heroCard.addSubview(hRow)
+        heroCard.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(openHero)))
+        NSLayoutConstraint.activate([
+            hRow.topAnchor.constraint(equalTo: heroCard.topAnchor, constant: 18),
+            hRow.bottomAnchor.constraint(equalTo: heroCard.bottomAnchor, constant: -18),
+            hRow.leadingAnchor.constraint(equalTo: heroCard.leadingAnchor, constant: 18),
+            hRow.trailingAnchor.constraint(equalTo: heroCard.trailingAnchor, constant: -18),
+            heroCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 132)
+        ])
+
+        categorySeg.selectedSegmentIndex = 0
+        categorySeg.addTarget(self, action: #selector(filterList), for: .valueChanged)
+
+        stack.addArrangedSubview(heroCard)
+        stack.addArrangedSubview(categorySeg)
+        header.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: header.topAnchor, constant: 8),
+            stack.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: -10)
+        ])
+
+        table.tableHeaderView = header
+        table.dataSource = self
+        table.delegate = self
+        table.separatorStyle = .none
+        table.register(AppCardCell.self, forCellReuseIdentifier: "app")
+        let rc = UIRefreshControl()
+        rc.addTarget(self, action: #selector(load), for: .valueChanged)
+        table.refreshControl = rc
+        table.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(table)
+        NSLayoutConstraint.activate([
+            table.topAnchor.constraint(equalTo: view.topAnchor),
+            table.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            table.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            table.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+        filterList()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        heroGrad.frame = heroCard.bounds
+    }
+
+    @objc private func applyTheme() {
+        view.backgroundColor = ThemeSpec.background
+        table.backgroundColor = ThemeSpec.background
+        let seed = ThemeSpec.seed()
+        heroGrad.colors = [seed.hStart.cgColor, seed.hEnd.cgColor]
+        heroIcon.image = HerGlyph.icon(for: "hermax", size: 56, tile: UIColor.white.withAlphaComponent(0.2), cookieColor: .white)
+        table.reloadData()
+    }
+
+    @objc private func openHero() {
+        if let app = featuredApp {
+            navigationController?.pushViewController(DetailView(app: app), animated: true)
+        }
+    }
+
+    @objc private func load() {
+        Task {
+            defer { table.refreshControl?.endRefreshing() }
+            do {
+                let res = try await API.shared.call("/api/store?catalog=1", authenticated: false)
+                apps = res["apps"] as? [Object] ?? []
+                nativeInfo = res["native"] as? Object ?? [:]
+                if let d = try? JSONSerialization.data(withJSONObject: apps) { UserDefaults.standard.set(d, forKey: "catalog_v2") }
+                featuredApp = apps.first { ($0["id"] as? String) == "hermax" } ?? apps.first
+                if let f = featuredApp {
+                    heroTitle.text = "\(f["name"] as? String ?? "") \(f["version"] as? String ?? "")"
+                    heroSub.text = f["shortDesc"] as? String ?? ""
+                }
+                filterList()
+                await checkSubscriptions()
+            } catch {
+                if apps.isEmpty { showError(error) }
+            }
+        }
+    }
+
+    private func checkSubscriptions() async {
+        guard await API.shared.loggedIn() else { return }
+        guard let settings = try? await API.shared.call("/api/store"),
+              let prefs = settings["preferences"] as? Object,
+              let subs = prefs["subscriptions"] as? [String] else { return }
         var changed: [String] = []
-        for app in apps where subscriptions.contains(app["id"] as? String ?? "") {
-            let key = "version_" + (app["id"] as? String ?? ""), version = app["version"] as? String ?? ""
-            if let old = UserDefaults.standard.string(forKey: key), old != version { changed.append((app["name"] as? String ?? "") + " " + version) }; UserDefaults.standard.set(version, forKey: key)
+        for app in apps where subs.contains(app["id"] as? String ?? "") {
+            let key = "version_" + (app["id"] as? String ?? "")
+            let version = app["version"] as? String ?? ""
+            if let old = UserDefaults.standard.string(forKey: key), old != version {
+                changed.append((app["name"] as? String ?? "") + " " + version)
+            }
+            UserDefaults.standard.set(version, forKey: key)
         }
-        if !changed.isEmpty { showError(APIError("Доступны обновления: " + changed.joined(separator: ", "))) }
-    } catch { showError(error) } } }
-    func updateSearchResults(for searchController: UISearchController) { let query = searchController.searchBar.text?.lowercased() ?? ""; filtered = apps.filter { query.isEmpty || (($0["name"] as? String ?? "") + ($0["shortDesc"] as? String ?? "")).lowercased().contains(query) }; tableView.reloadData() }
-    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { filtered.count }
-    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil), app = filtered[indexPath.row]; cell.textLabel?.text = app["name"] as? String; cell.textLabel?.font = .boldSystemFont(ofSize: 20); cell.detailTextLabel?.text = "v\(app["version"] as? String ?? "") · \(app["sizeMb"] as? String ?? "")\n\(app["shortDesc"] as? String ?? "")"; cell.detailTextLabel?.numberOfLines = 0; cell.accessoryType = .disclosureIndicator; cell.imageView?.image = UIImage(systemName: "app.dashed"); return cell
-    }
-    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) { navigationController?.pushViewController(DetailView(app: filtered[indexPath.row]), animated: true) }
-}
-class DetailView: UITableViewController {
-    let app: Object; var preferences: Object = [:]
-    init(app: Object) { self.app = app; super.init(style: .insetGrouped) }
-    required init?(coder: NSCoder) { fatalError("init(coder:)") }
-    override func viewDidLoad() { super.viewDidLoad(); title = app["name"] as? String; Task { do { let data = try await API.shared.call("/api/store"); preferences = data["preferences"] as? Object ?? [:]; tableView.reloadData() } catch { showError(error) } } }
-    override func numberOfSections(in tableView: UITableView) -> Int { 2 + (app["changelog"] as? [Object] ?? []).count }
-    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { section == 0 ? 3 : section == 1 ? 1 : ((app["changelog"] as? [Object] ?? [])[section - 2]["items"] as? [String] ?? []).count }
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? { if section == 0 { return "Версия " + (app["version"] as? String ?? "") }; if section == 1 { return "Контрольная сумма SHA-256" }; let release = (app["changelog"] as? [Object] ?? [])[section - 2]; return (release["tag"] as? String ?? "") + " · " + (release["date"] as? String ?? "") }
-    override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
-        let cell = UITableViewCell(); cell.textLabel?.numberOfLines = 0
-        if path.section == 0 { if path.row == 0 { cell.textLabel?.text = app["shortDesc"] as? String } else if path.row == 1 { cell.textLabel?.text = "Скачать проверенный APK для Android"; cell.imageView?.image = UIImage(systemName: "arrow.down.circle"); cell.textLabel?.textColor = .systemPurple } else { let follows = (preferences["subscriptions"] as? [String] ?? []).contains(app["id"] as? String ?? ""); cell.textLabel?.text = follows ? "Не следить за обновлениями" : "Следить за обновлениями"; cell.imageView?.image = UIImage(systemName: follows ? "bell.slash" : "bell") } }
-        else if path.section == 1 { let checksum = app["sha256"] as? String ?? ""; cell.textLabel?.text = checksum.isEmpty ? "Не опубликована. Проверенная загрузка недоступна." : checksum; cell.textLabel?.font = .monospacedSystemFont(ofSize: 12, weight: .regular) }
-        else { cell.textLabel?.text = ((app["changelog"] as? [Object] ?? [])[path.section - 2]["items"] as? [String] ?? [])[path.row] }; return cell
-    }
-    override func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) {
-        tableView.deselectRow(at: path, animated: true); guard path.section == 0 else { return }
-        if path.row == 1 { let alert = UIAlertController(title: "Файл для Android", message: "На iPhone нельзя установить APK. Можно скачать проверенный файл и передать на Android.", preferredStyle: .alert); alert.addAction(UIAlertAction(title: "Скачать", style: .default) { _ in self.download() }); alert.addAction(UIAlertAction(title: "Отмена", style: .cancel)); present(alert, animated: true) }
-        if path.row == 2 { Task { do { let id = app["id"] as? String ?? ""; var list = preferences["subscriptions"] as? [String] ?? []; if list.contains(id) { list.removeAll { $0 == id } } else { list.append(id) }; let data = try await API.shared.call("/api/store", ["subscriptions": list]); preferences = data["preferences"] as? Object ?? [:]; tableView.reloadData() } catch { showError(error) } } }
-    }
-    private func download() { Task { do {
-        let expected = app["sha256"] as? String ?? ""
-        guard expected.range(of: "^[a-fA-F0-9]{64}$", options: .regularExpression) != nil, let url = URL(string: app["apkUrl"] as? String ?? ""), url.scheme == "https" else { throw APIError("Нет контрольной суммы издателя") }
-        navigationItem.prompt = "Загрузка и проверка SHA-256…"
-        defer { navigationItem.prompt = nil }
-        let (temporary, response) = try await URLSession.shared.download(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw APIError("Не удалось скачать файл") }
-        let actual = try await Task.detached { () throws -> String in let input = try FileHandle(forReadingFrom: temporary); defer { try? input.close() }; var hasher = SHA256(); var total = 0; while let data = try input.read(upToCount: 65536), !data.isEmpty { total += data.count; if total > 800 * 1024 * 1024 { throw APIError("Слишком большой файл") }; hasher.update(data: data) }; return hasher.finalize().map { String(format: "%02x", $0) }.joined() }.value
-        guard actual == expected.lowercased() else { try? FileManager.default.removeItem(at: temporary); throw APIError("SHA-256 не совпал. Файл не будет передан.") }
-        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".apk"); try FileManager.default.moveItem(at: temporary, to: destination)
-        let share = UIActivityViewController(activityItems: [destination], applicationActivities: nil); share.popoverPresentationController?.sourceView = view; share.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: destination) }; present(share, animated: true)
-    } catch { showError(error) } } }
-}
-class InboxView: UITableViewController {
-    var conversations: [Object] = []
-    override func viewDidLoad() { super.viewDidLoad(); title = "Сообщения"; navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "square.and.pencil"), style: .plain, target: self, action: #selector(startChat)); refreshControl = UIRefreshControl(); refreshControl?.addTarget(self, action: #selector(load), for: .valueChanged) }
-    override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); load() }
-    @objc func load() { Task { defer { refreshControl?.endRefreshing() }; do { let data = try await API.shared.call("/api/messages"); conversations = data["conversations"] as? [Object] ?? []; tableView.reloadData() } catch { showError(error) } } }
-    @objc func startChat() { let alert = UIAlertController(title: "Новый диалог", message: "До первого ответа можно отправить три сообщения.", preferredStyle: .alert); alert.addTextField { $0.placeholder = "@юзернейм"; $0.autocapitalizationType = .none; $0.autocorrectionType = .no }; alert.addAction(UIAlertAction(title: "Написать", style: .default) { _ in let handle = (alert.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "").lowercased(); guard handle.range(of: "^[a-z0-9_]{3,64}$", options: .regularExpression) != nil else { self.showError(APIError("Укажите корректный юзернейм")); return }; self.navigationController?.pushViewController(ChatView(peer: handle), animated: true) }); alert.addAction(UIAlertAction(title: "Отмена", style: .cancel)); present(alert, animated: true) }
-    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { conversations.count }
-    override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell { let item = conversations[path.row], peer = item["peer"] as? Object ?? [:], cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil); cell.textLabel?.text = (peer["name"] as? String ?? "") + (item["unread"] as? Bool == true ? " · Новое" : ""); cell.detailTextLabel?.text = (item["last"] as? Object)?["text"] as? String; cell.accessoryType = .disclosureIndicator; return cell }
-    override func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) { let peer = conversations[path.row]["peer"] as? Object ?? [:]; navigationController?.pushViewController(ChatView(peer: peer["handle"] as? String ?? ""), animated: true) }
-}
-class ChatCell: UITableViewCell {
-    let body = label(""), quote = label("", size: 12), stamp = label("", size: 11), photo = UIImageView()
-    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
-        super.init(style: style, reuseIdentifier: reuseIdentifier); selectionStyle = .none; photo.contentMode = .scaleAspectFit; photo.clipsToBounds = true; photo.layer.cornerRadius = 14; photo.heightAnchor.constraint(equalToConstant: 190).isActive = true; quote.textColor = .systemPurple; stamp.textColor = .secondaryLabel
-        let stack = UIStackView(arrangedSubviews: [quote, photo, body, stamp]); stack.axis = .vertical; stack.spacing = 6; stack.translatesAutoresizingMaskIntoConstraints = false; contentView.addSubview(stack); NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 18), stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -18), stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12), stack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -12)])
-    }
-    required init?(coder: NSCoder) { fatalError("init(coder:)") }
-}
-class ChatView: UIViewController, UITableViewDataSource, UITableViewDelegate, UITextViewDelegate, PHPickerViewControllerDelegate {
-    let peer: String; let table = UITableView(frame: .zero, style: .plain), input = UITextView(), status = label("", size: 12), attachment = label("", size: 12)
-    private var messages: [Object] = [], state: Object = [:], photo: Object?, replyTo: String?, messageID = UUID().uuidString, timer: Timer?, loading = false, sending = false, lastTyping = Date.distantPast
-    private var photoCache: [String: UIImage] = [:], lastRead = 0
-    private var sendButton: UIButton!, photoButton: UIButton!
-    init(peer: String) { self.peer = peer; super.init(nibName: nil, bundle: nil) }
-    required init?(coder: NSCoder) { fatalError("init(coder:)") }
-    override func viewDidLoad() {
-        super.viewDidLoad(); title = "@" + peer; view.backgroundColor = .systemBackground; table.dataSource = self; table.delegate = self; table.register(ChatCell.self, forCellReuseIdentifier: "message"); table.separatorStyle = .none; table.keyboardDismissMode = .interactive
-        navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "hand.raised"), style: .plain, target: self, action: #selector(block))
-        input.font = .systemFont(ofSize: 16); input.layer.cornerRadius = 14; input.backgroundColor = .secondarySystemBackground; input.delegate = self; input.heightAnchor.constraint(equalToConstant: 52).isActive = true
-        sendButton = action("", symbol: "paperplane.fill") { [weak self] in self?.send() }; sendButton.accessibilityLabel = "Отправить"
-        photoButton = action("", symbol: "photo") { [weak self] in self?.pick() }; photoButton.accessibilityLabel = "Прикрепить фотографию"
-        let row = UIStackView(arrangedSubviews: [photoButton, input, sendButton]); row.spacing = 8; row.alignment = .center; photoButton.widthAnchor.constraint(equalToConstant: 44).isActive = true; sendButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        let clear = action("Убрать вложение / ответ") { [weak self] in self?.photo = nil; self?.replyTo = nil; self?.messageID = UUID().uuidString; self?.updateStatus() }
-        let form = UIStackView(arrangedSubviews: [status, attachment, clear, row]); form.axis = .vertical; form.spacing = 4
-        table.translatesAutoresizingMaskIntoConstraints = false; form.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(table); view.addSubview(form)
-        NSLayoutConstraint.activate([table.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor), table.leadingAnchor.constraint(equalTo: view.leadingAnchor), table.trailingAnchor.constraint(equalTo: view.trailingAnchor), table.bottomAnchor.constraint(equalTo: form.topAnchor, constant: -8), form.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12), form.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12), form.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8)])
-        load()
-    }
-    override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); timer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in if UIApplication.shared.applicationState == .active { self?.load() } } }
-    override func viewDidDisappear(_ animated: Bool) { super.viewDidDisappear(animated); timer?.invalidate(); timer = nil }
-    private func path(_ suffix: String = "") -> String { "/api/messages?peer=" + peer + suffix }
-    private func load(before: Int? = nil) {
-        guard !loading, !sending else { return }; loading = true
-        Task { defer { loading = false }; do {
-            let result = try await API.shared.call(path(before.map { "&before=\($0)" } ?? "")); state = result
-            let incoming = result["messages"] as? [Object] ?? []; var merged: [String: Object] = [:]; for message in messages + incoming { if let id = message["id"] as? String { merged[id] = message } }; messages = merged.values.sorted { ($0["sequence"] as? Int ?? 0) < ($1["sequence"] as? Int ?? 0) }
-            let oldCount = table.numberOfRows(inSection: 0); table.reloadData(); updateStatus()
-            if oldCount == 0 || (messages.count > oldCount && before == nil) { if !messages.isEmpty { table.scrollToRow(at: IndexPath(row: messages.count - 1, section: 0), at: .bottom, animated: false) } }
-            navigationItem.leftItemsSupplementBackButton = true
-            if result["hasOlder"] as? Bool == true { navigationItem.leftBarButtonItem = UIBarButtonItem(title: "Ранее", style: .plain, target: self, action: #selector(older)) }
-            if let sequence = result["sequence"] as? Int, sequence > lastRead { do { _ = try await API.shared.call("/api/messages", ["action": "read", "peer": peer, "sequence": sequence]); lastRead = sequence } catch {} }
-        } catch { showError(error) } }
-    }
-    @objc private func older() { if let sequence = messages.first?["sequence"] as? Int { load(before: sequence) } }
-    private func updateStatus() {
-        let remaining = state["remaining"] as? Int, locked = state["blockedByMe"] as? Bool == true || state["blockedByPeer"] as? Bool == true || state["privacyLocked"] as? Bool == true || (state["unlimited"] as? Bool != true && remaining == 0)
-        input.isEditable = !locked && !sending; sendButton.isEnabled = !locked && !sending; photoButton.isEnabled = !locked && !sending
-        status.text = state["typing"] as? Bool == true ? "Печатает…" : locked ? "Переписка ограничена или требуется первый ответ" : state["unlimited"] as? Bool == true ? "Общение без лимита" : remaining.map { "До первого ответа осталось: \($0)" } ?? "Ответьте, чтобы начать общение без лимита"
-        attachment.text = (photo != nil ? "Фото прикреплено. " : "") + (replyTo != nil ? "Ответ на выбранное сообщение." : ""); attachment.isHidden = photo == nil && replyTo == nil
-    }
-    func textViewDidChange(_ textView: UITextView) {
-        if textView.text.count > 2000 { textView.text = String(textView.text.prefix(2000)) }; messageID = UUID().uuidString
-        if Date().timeIntervalSince(lastTyping) > 3, (state["sequence"] as? Int ?? 0) > 0 { lastTyping = Date(); Task { _ = try? await API.shared.call("/api/messages", ["action": "typing", "peer": peer, "active": !textView.text.isEmpty]) } }
-    }
-    private func send() {
-        guard !sending, input.isEditable, !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || photo != nil else { return }; sending = true; updateStatus()
-        var body: Object = ["action": "send", "peer": peer, "text": input.text ?? "", "id": messageID]; if let photo = photo { body["image"] = photo }; if let replyTo = replyTo { body["replyTo"] = replyTo }
-        Task { do { _ = try await API.shared.call("/api/messages", body); input.text = ""; photo = nil; replyTo = nil; messageID = UUID().uuidString; sending = false; load() } catch { sending = false; updateStatus(); showError(error) } }
-    }
-    @objc private func block() { let blocked = state["blockedByMe"] as? Bool != true; let alert = UIAlertController(title: blocked ? "Заблокировать?" : "Разблокировать?", message: "Блокировка запрещает новые сообщения в обе стороны. История остаётся.", preferredStyle: .alert); alert.addAction(UIAlertAction(title: blocked ? "Заблокировать" : "Разблокировать", style: blocked ? .destructive : .default) { _ in Task { do { _ = try await API.shared.call("/api/messages", ["action": "block", "peer": self.peer, "blocked": blocked]); self.load() } catch { self.showError(error) } } }); alert.addAction(UIAlertAction(title: "Отмена", style: .cancel)); present(alert, animated: true) }
-    private func pick() { var config = PHPickerConfiguration(); config.filter = .images; config.selectionLimit = 1; let picker = PHPickerViewController(configuration: config); picker.delegate = self; present(picker, animated: true) }
-    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-        picker.dismiss(animated: true); guard let provider = results.first?.itemProvider, provider.canLoadObject(ofClass: UIImage.self) else { return }
-        provider.loadObject(ofClass: UIImage.self) { [weak self] object, error in
-            guard let self = self, let image = object as? UIImage else { return }
-            let size = image.size, scale = min(1, 1280 / max(size.width, size.height)), target = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
-            let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
-            let reduced = UIGraphicsImageRenderer(size: target, format: format).image { context in UIColor.white.setFill(); context.fill(CGRect(origin: .zero, size: target)); image.draw(in: CGRect(origin: .zero, size: target)) }
-            var data: Data?; for quality in stride(from: CGFloat(0.82), through: CGFloat(0.22), by: -0.12) { data = reduced.jpegData(compressionQuality: quality); if (data?.count ?? Int.max) < 134000 { break } }
-            DispatchQueue.main.async { guard let bytes = data, bytes.count < 134000 else { self.showError(APIError("Фото не удалось сжать")); return }; self.photo = ["data": "data:image/jpeg;base64," + bytes.base64EncodedString(), "width": Int(target.width), "height": Int(target.height)]; self.messageID = UUID().uuidString; self.updateStatus() }
+        if !changed.isEmpty {
+            showError(APIError("Доступны обновления: " + changed.joined(separator: ", ")))
         }
     }
-    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { messages.count }
+
+    func updateSearchResults(for searchController: UISearchController) { filterList() }
+
+    @objc private func filterList() {
+        let q = (search.searchBar.text ?? "").lowercased()
+        let cat = catMap[max(0, min(3, categorySeg.selectedSegmentIndex))]
+        filtered = apps.filter { app in
+            if cat != "all", (app["category"] as? String) != cat { return false }
+            let hay = ((app["name"] as? String ?? "") + " " + (app["shortDesc"] as? String ?? "")).lowercased()
+            return q.isEmpty || hay.contains(q)
+        }
+        table.reloadData()
+    }
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { filtered.count }
+
     func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "message", for: path) as! ChatCell, message = messages[path.row], id = message["id"] as? String ?? ""
-        cell.body.text = message["text"] as? String; cell.backgroundColor = message["mine"] as? Bool == true ? .secondarySystemGroupedBackground : .systemBackground
-        let reply = message["reply"] as? Object; cell.quote.isHidden = reply == nil; cell.quote.text = "Ответ: " + (reply?["text"] as? String ?? "Фотография")
-        let date = Date(timeIntervalSince1970: (message["ts"] as? Double ?? 0) / 1000), formatter = DateFormatter(); formatter.dateFormat = "HH:mm"; cell.stamp.text = formatter.string(from: date) + ((message["mine"] as? Bool == true && (message["sequence"] as? Int ?? 0) <= (state["peerReadSequence"] as? Int ?? 0)) ? " · Прочитано" : "")
-        cell.photo.isHidden = message["image"] == nil; cell.photo.image = nil; cell.accessibilityIdentifier = id
-        if message["image"] != nil {
-            if let cached = photoCache[id] { cell.photo.image = cached }
-            else { Task { do { let result = try await API.shared.call(self.path("&image=" + id)); if let source = (result["image"] as? Object)?["data"] as? String, let encoded = source.split(separator: ",", maxSplits: 1).last, let data = Data(base64Encoded: String(encoded)), let image = UIImage(data: data) { photoCache[id] = image; if cell.accessibilityIdentifier == id { cell.photo.image = image } } } catch {} } }
-        }
+        let cell = tableView.dequeueReusableCell(withIdentifier: "app", for: path) as! AppCardCell
+        cell.configure(with: filtered[path.row])
         return cell
     }
-    func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) { replyTo = messages[path.row]["id"] as? String; messageID = UUID().uuidString; updateStatus(); input.becomeFirstResponder() }
-}
-class AccountView: UITableViewController {
-    var user: Object = [:], preferences: Object = [:], sessions: [Object] = []
-    init() { super.init(style: .insetGrouped) }; required init?(coder: NSCoder) { fatalError("init(coder:)") }
-    override func viewDidLoad() { super.viewDidLoad(); title = "Аккаунт" }
-    override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); Task { do { user = await API.shared.user(); let data = try await API.shared.call("/api/store"); preferences = data["preferences"] as? Object ?? [:]; let devices = try await API.shared.call("/api/app-auth"); sessions = devices["sessions"] as? [Object] ?? []; tableView.reloadData() } catch { showError(error) } } }
-    override func numberOfSections(in tableView: UITableView) -> Int { 2 }
-    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { section == 0 ? 5 : sessions.count }
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? { section == 0 ? "HerStore 2.0.1" : "Приложения с доступом" }
-    override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
-        let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
-        if path.section == 1 { let session = sessions[path.row]; cell.textLabel?.text = session["device"] as? String; cell.detailTextLabel?.text = session["current"] as? Bool == true ? "Это устройство" : "Нажмите, чтобы отключить" }
-        else { let values = [user["name"] as? String ?? "Профиль", "Кто может писать мне", "Тема приложения", "Обновления приложений", "Выйти"]; cell.textLabel?.text = values[path.row]; if path.row == 0 { cell.detailTextLabel?.text = "@" + (user["handle"] as? String ?? "") }; if path.row == 4 { cell.textLabel?.textColor = .systemRed } }; return cell
+
+    func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) {
+        navigationController?.pushViewController(DetailView(app: filtered[path.row]), animated: true)
     }
-    override func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) {
-        tableView.deselectRow(at: path, animated: true)
-        if path.section == 1 { let session = sessions[path.row]; guard session["current"] as? Bool != true, let id = session["id"] as? String else { return }; let alert = UIAlertController(title: "Отключить устройство?", message: nil, preferredStyle: .alert); alert.addAction(UIAlertAction(title: "Отключить", style: .destructive) { _ in Task { do { _ = try await API.shared.call("/api/app-auth", ["action": "revoke", "id": id]); self.viewWillAppear(false) } catch { self.showError(error) } } }); alert.addAction(UIAlertAction(title: "Отмена", style: .cancel)); present(alert, animated: true); return }
-        if path.row == 0 { web(home + "/#u=" + (user["handle"] as? String ?? "")) }
-        if path.row == 1 { let alert = UIAlertController(title: "Входящие сообщения", message: nil, preferredStyle: .alert); for (index, title) in ["Все с профилем", "После моего первого сообщения", "Никто"].enumerated() { alert.addAction(UIAlertAction(title: title, style: .default) { _ in Task { do { _ = try await API.shared.call("/api/store", ["messagePolicy": ["everyone", "initiated", "none"][index]]) } catch { self.showError(error) } } }) }; alert.addAction(UIAlertAction(title: "Отмена", style: .cancel)); present(alert, animated: true) }
-        if path.row == 2 { let alert = UIAlertController(title: "Оформление", message: nil, preferredStyle: .alert); for (index, title) in ["Как в системе", "Светлая", "Тёмная"].enumerated() { alert.addAction(UIAlertAction(title: title, style: .default) { _ in self.view.window?.overrideUserInterfaceStyle = [.unspecified, .light, .dark][index]; UserDefaults.standard.set(index, forKey: "theme") }) }; alert.addAction(UIAlertAction(title: "Отмена", style: .cancel)); present(alert, animated: true) }
-        if path.row == 3 { showError(APIError("Подписка включается на странице приложения. На iPhone версии проверяются при открытии каталога. Мгновенные push-уведомления не используются.")) }
-        if path.row == 4 { let alert = UIAlertController(title: "Выйти из приложения?", message: nil, preferredStyle: .alert); alert.addAction(UIAlertAction(title: "Выйти", style: .destructive) { _ in Task { do { let id = await API.shared.sessionID(); _ = try await API.shared.call("/api/app-auth", ["action": "revoke", "id": id]); await API.shared.clear(); (UIApplication.shared.delegate as? AppDelegate)?.showLogin() } catch { self.showError(error) } } }); alert.addAction(UIAlertAction(title: "Отмена", style: .cancel)); present(alert, animated: true) }
+}
+
+class AppCardCell: UITableViewCell {
+    private let card = makeCard()
+    private let iconView = UIImageView()
+    private let titleLbl = makeLabel("", size: 18, weight: .bold)
+    private let metaLbl = makeLabel("", size: 12.5, color: ThemeSpec.muted)
+    private let descLbl = makeLabel("", size: 13.5, color: ThemeSpec.muted)
+    private let verLbl = makeLabel("", size: 11.5, weight: .bold, color: ThemeSpec.onContainer)
+    private let verWrap = UIView()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+
+        card.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(card)
+
+        iconView.contentMode = .scaleAspectFit
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 52).isActive = true
+
+        verWrap.layer.cornerRadius = 10
+        verWrap.translatesAutoresizingMaskIntoConstraints = false
+        verLbl.translatesAutoresizingMaskIntoConstraints = false
+        verWrap.addSubview(verLbl)
+        verWrap.setContentHuggingPriority(.required, for: .horizontal)
+
+        let tRow = UIStackView(arrangedSubviews: [titleLbl, verWrap])
+        tRow.spacing = 8
+        tRow.alignment = .center
+        let info = UIStackView(arrangedSubviews: [tRow, metaLbl])
+        info.axis = .vertical
+        info.spacing = 3
+
+        let top = UIStackView(arrangedSubviews: [iconView, info])
+        top.spacing = 12
+        top.alignment = .center
+
+        descLbl.numberOfLines = 2
+        let col = UIStackView(arrangedSubviews: [top, descLbl])
+        col.axis = .vertical
+        col.spacing = 10
+        col.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(col)
+
+        NSLayoutConstraint.activate([
+            card.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 5),
+            card.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
+            card.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
+            card.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
+            verLbl.topAnchor.constraint(equalTo: verWrap.topAnchor, constant: 3),
+            verLbl.bottomAnchor.constraint(equalTo: verWrap.bottomAnchor, constant: -3),
+            verLbl.leadingAnchor.constraint(equalTo: verWrap.leadingAnchor, constant: 8),
+            verLbl.trailingAnchor.constraint(equalTo: verWrap.trailingAnchor, constant: -8),
+            col.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            col.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+            col.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            col.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:)") }
+
+    func configure(with app: Object) {
+        let id = app["id"] as? String ?? "herstore"
+        card.backgroundColor = ThemeSpec.surface
+        card.layer.borderColor = ThemeSpec.outline.cgColor
+        iconView.image = HerGlyph.icon(for: id, size: 52)
+        titleLbl.text = app["name"] as? String
+        titleLbl.textColor = ThemeSpec.ink
+        verWrap.backgroundColor = ThemeSpec.container
+        verLbl.text = "v" + (app["version"] as? String ?? "")
+        verLbl.textColor = ThemeSpec.onContainer
+
+        let size = app["sizeMb"] as? String ?? ""
+        if let rating = app["rating"] as? Double, let count = app["reviewCount"] as? Int, count > 0 {
+            metaLbl.text = String(format: "★ %.1f (%d) · %@", rating, count, size)
+        } else {
+            metaLbl.text = "\(app["base"] as? String ?? "") · \(size)"
+        }
+        descLbl.text = app["shortDesc"] as? String
+    }
+}
+
+class DetailView: UIViewController {
+    private let app: Object
+    private var preferences: Object = [:]
+    private var reviews: [Object] = []
+    private var ratingAvg: Double?
+    private var pickedStars = 5
+
+    private let scroll = UIScrollView()
+    private let stack = UIStackView()
+    private let seg = UISegmentedControl(items: ["Обзор", "Отзывы", "Изменения"])
+    private let tabHost = UIStackView()
+    private let progressBar = UIProgressView(progressViewStyle: .default)
+    private let progressLabel = makeLabel("", size: 12.5, weight: .semibold, color: ThemeSpec.accent)
+    private let progressWrap = UIStackView()
+    private var followBtn: UIButton!
+    private var dlHelper: ApkDownloadHelper?
+
+    init(app: Object) {
+        self.app = app
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:)") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = app["name"] as? String
+        view.backgroundColor = ThemeSpec.background
+        setupUI()
+        loadMeta()
+    }
+
+    private func setupUI() {
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scroll)
+        stack.axis = .vertical
+        stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -16),
+            stack.bottomAnchor.constraint(equalTo: scroll.bottomAnchor, constant: -28)
+        ])
+
+        // Hero Card
+        let card = makeCard()
+        let cStack = UIStackView()
+        cStack.axis = .vertical
+        cStack.spacing = 12
+        cStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let id = app["id"] as? String ?? "herstore"
+        let icon = UIImageView(image: HerGlyph.icon(for: id, size: 64, tile: ThemeSpec.accent, cookieColor: .white))
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 64).isActive = true
+
+        let info = UIStackView(arrangedSubviews: [
+            makeLabel(app["name"] as? String ?? "", size: 22, weight: .bold),
+            makeLabel("v\(app["version"] as? String ?? "") · \(app["sizeMb"] as? String ?? "") · \(app["base"] as? String ?? "")", size: 13, color: ThemeSpec.muted)
+        ])
+        info.axis = .vertical
+        info.spacing = 3
+
+        let topRow = UIStackView(arrangedSubviews: [icon, info])
+        topRow.spacing = 14
+        topRow.alignment = .center
+        cStack.addArrangedSubview(topRow)
+        cStack.addArrangedSubview(makeLabel(app["shortDesc"] as? String ?? "", size: 14.5))
+
+        progressWrap.axis = .vertical
+        progressWrap.spacing = 6
+        progressWrap.isHidden = true
+        progressWrap.addArrangedSubview(progressLabel)
+        progressWrap.addArrangedSubview(progressBar)
+        cStack.addArrangedSubview(progressWrap)
+
+        let dlBtn = makeButton("Скачать проверенный APK (передать)", symbol: "arrow.down.circle.fill", filled: true) { [weak self] in
+            self?.confirmDownload()
+        }
+        followBtn = makeButton("Следить за обновлениями", symbol: "bell") { [weak self] in
+            self?.toggleSub()
+        }
+        cStack.addArrangedSubview(dlBtn)
+        cStack.addArrangedSubview(followBtn)
+
+        let linksRow = UIStackView()
+        linksRow.spacing = 8
+        linksRow.distribution = .fillEqually
+        if let tg = app["telegramUrl"] as? String, !tg.isEmpty {
+            linksRow.addArrangedSubview(makeButton(app["telegramLabel"] as? String ?? "Telegram", symbol: "paperplane") { [weak self] in
+                self?.web(tg)
+            })
+        }
+        if let repo = app["repoUrl"] as? String, !repo.isEmpty {
+            linksRow.addArrangedSubview(makeButton("GitHub", symbol: "chevron.left.forwardslash.chevron.right") { [weak self] in
+                self?.web(repo)
+            })
+        }
+        if !linksRow.arrangedSubviews.isEmpty { cStack.addArrangedSubview(linksRow) }
+
+        card.addSubview(cStack)
+        NSLayoutConstraint.activate([
+            cStack.topAnchor.constraint(equalTo: card.topAnchor, constant: 16),
+            cStack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            cStack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            cStack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -16)
+        ])
+        stack.addArrangedSubview(card)
+
+        seg.selectedSegmentIndex = 0
+        seg.addTarget(self, action: #selector(renderTab), for: .valueChanged)
+        stack.addArrangedSubview(seg)
+
+        tabHost.axis = .vertical
+        tabHost.spacing = 12
+        stack.addArrangedSubview(tabHost)
+        renderTab()
+    }
+
+    private func loadMeta() {
+        let id = app["id"] as? String ?? ""
+        Task {
+            if await API.shared.loggedIn(), let d = try? await API.shared.call("/api/store") {
+                preferences = d["preferences"] as? Object ?? [:]
+                updateFollowBtn()
+            }
+            if let r = try? await API.shared.call("/api/store?reviews=" + id, authenticated: false) {
+                reviews = r["reviews"] as? [Object] ?? []
+                ratingAvg = r["average"] as? Double
+                let cnt = r["count"] as? Int ?? 0
+                seg.setTitle(cnt > 0 ? "Отзывы (\(cnt))" : "Отзывы", forSegmentAt: 1)
+                if seg.selectedSegmentIndex == 1 { renderTab() }
+            }
+        }
+    }
+
+    private func updateFollowBtn() {
+        let id = app["id"] as? String ?? ""
+        let follows = (preferences["subscriptions"] as? [String] ?? []).contains(id)
+        var cfg = followBtn.configuration
+        cfg?.title = follows ? "Вы подписаны на обновления ✓" : "Следить за обновлениями"
+        cfg?.image = UIImage(systemName: follows ? "bell.fill" : "bell")
+        followBtn.configuration = cfg
+    }
+
+    private func toggleSub() {
+        Task {
+            guard await API.shared.loggedIn() else {
+                showError(APIError("Войдите в профиль, чтобы следить за обновлениями"))
+                return
+            }
+            let id = app["id"] as? String ?? ""
+            var list = preferences["subscriptions"] as? [String] ?? []
+            if list.contains(id) { list.removeAll { $0 == id } } else { list.append(id) }
+            do {
+                let d = try await API.shared.call("/api/store", ["subscriptions": list])
+                preferences = d["preferences"] as? Object ?? [:]
+                updateFollowBtn()
+            } catch { showError(error) }
+        }
+    }
+
+    @objc private func renderTab() {
+        tabHost.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        if seg.selectedSegmentIndex == 0 { renderOverview() }
+        else if seg.selectedSegmentIndex == 1 { renderReviews() }
+        else { renderChangelog() }
+    }
+
+    private func renderOverview() {
+        let screens = app["screens"] as? [Object] ?? []
+        if !screens.isEmpty {
+            let galleryScroll = UIScrollView()
+            galleryScroll.showsHorizontalScrollIndicator = false
+            let row = UIStackView()
+            row.spacing = 10
+            row.translatesAutoresizingMaskIntoConstraints = false
+            galleryScroll.addSubview(row)
+            NSLayoutConstraint.activate([
+                row.topAnchor.constraint(equalTo: galleryScroll.topAnchor),
+                row.bottomAnchor.constraint(equalTo: galleryScroll.bottomAnchor),
+                row.leadingAnchor.constraint(equalTo: galleryScroll.leadingAnchor),
+                row.trailingAnchor.constraint(equalTo: galleryScroll.trailingAnchor),
+                row.heightAnchor.constraint(equalTo: galleryScroll.heightAnchor),
+                galleryScroll.heightAnchor.constraint(equalToConstant: 260)
+            ])
+            for s in screens {
+                let src = s["src"] as? String ?? ""
+                let cap = s["title"] as? String ?? ""
+                let iv = UIImageView()
+                iv.contentMode = .scaleAspectFill
+                iv.clipsToBounds = true
+                iv.layer.cornerRadius = 16
+                iv.backgroundColor = ThemeSpec.surfaceVariant
+                iv.isUserInteractionEnabled = true
+                iv.widthAnchor.constraint(equalToConstant: 146).isActive = true
+                Task {
+                    if let img = await ImgCache.shared.image(for: src) {
+                        await MainActor.run {
+                            iv.image = img
+                            iv.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.screenTapped(_:))))
+                            iv.accessibilityLabel = cap
+                        }
+                    }
+                }
+                row.addArrangedSubview(iv)
+            }
+            tabHost.addArrangedSubview(galleryScroll)
+        }
+
+        for f in app["features"] as? [Object] ?? [] {
+            let c = makeCard()
+            let st = UIStackView(arrangedSubviews: [
+                makeLabel(f["title"] as? String ?? "", size: 15.5, weight: .bold),
+                makeLabel(f["text"] as? String ?? "", size: 13.5, color: ThemeSpec.muted)
+            ])
+            st.axis = .vertical
+            st.spacing = 4
+            st.translatesAutoresizingMaskIntoConstraints = false
+            c.addSubview(st)
+            NSLayoutConstraint.activate([
+                st.topAnchor.constraint(equalTo: c.topAnchor, constant: 14),
+                st.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 14),
+                st.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -14),
+                st.bottomAnchor.constraint(equalTo: c.bottomAnchor, constant: -14)
+            ])
+            tabHost.addArrangedSubview(c)
+        }
+
+        let sha = app["sha256"] as? String ?? ""
+        let sc = makeCard()
+        let ss = UIStackView(arrangedSubviews: [
+            makeLabel("Контрольная сумма SHA-256", size: 15, weight: .bold),
+            makeLabel(sha.isEmpty ? "Не опубликована" : sha, size: 12, color: ThemeSpec.muted),
+            makeButton("Скопировать SHA-256", symbol: "doc.on.doc") { [weak self] in
+                UIPasteboard.general.string = sha
+                self?.showToast("SHA-256 скопирован")
+            }
+        ])
+        ss.axis = .vertical
+        ss.spacing = 8
+        ss.translatesAutoresizingMaskIntoConstraints = false
+        sc.addSubview(ss)
+        NSLayoutConstraint.activate([
+            ss.topAnchor.constraint(equalTo: sc.topAnchor, constant: 14),
+            ss.leadingAnchor.constraint(equalTo: sc.leadingAnchor, constant: 14),
+            ss.trailingAnchor.constraint(equalTo: sc.trailingAnchor, constant: -14),
+            ss.bottomAnchor.constraint(equalTo: sc.bottomAnchor, constant: -14)
+        ])
+        tabHost.addArrangedSubview(sc)
+    }
+
+    @objc private func screenTapped(_ gr: UITapGestureRecognizer) {
+        guard let iv = gr.view as? UIImageView, let img = iv.image else { return }
+        present(UINavigationController(rootViewController: ZoomImageVC(image: img, caption: iv.accessibilityLabel ?? "")), animated: true)
+    }
+
+    private func renderReviews() {
+        let compose = makeCard()
+        let cs = UIStackView()
+        cs.axis = .vertical
+        cs.spacing = 10
+        cs.translatesAutoresizingMaskIntoConstraints = false
+        cs.addArrangedSubview(makeLabel("Оцените приложение", size: 16, weight: .bold))
+        let starRow = UIStackView()
+        starRow.spacing = 6
+        for i in 1...5 {
+            let b = UIButton(type: .system)
+            b.setImage(UIImage(systemName: i <= pickedStars ? "star.fill" : "star"), for: .normal)
+            b.tintColor = i <= pickedStars ? ThemeSpec.gold : ThemeSpec.muted
+            b.addAction(UIAction { [weak self] _ in
+                self?.pickedStars = i
+                self?.renderTab()
+            }, for: .touchUpInside)
+            starRow.addArrangedSubview(b)
+        }
+        cs.addArrangedSubview(starRow)
+        let writeBtn = makeButton("Написать отзыв", symbol: "square.and.pencil", filled: true) { [weak self] in
+            self?.promptReview()
+        }
+        cs.addArrangedSubview(writeBtn)
+        compose.addSubview(cs)
+        NSLayoutConstraint.activate([
+            cs.topAnchor.constraint(equalTo: compose.topAnchor, constant: 14),
+            cs.leadingAnchor.constraint(equalTo: compose.leadingAnchor, constant: 14),
+            cs.trailingAnchor.constraint(equalTo: compose.trailingAnchor, constant: -14),
+            cs.bottomAnchor.constraint(equalTo: compose.bottomAnchor, constant: -14)
+        ])
+        tabHost.addArrangedSubview(compose)
+
+        if reviews.isEmpty {
+            tabHost.addArrangedSubview(makeLabel("Отзывов пока нет — станьте первым!", size: 14, color: ThemeSpec.muted))
+        } else {
+            for r in reviews {
+                let rc = makeCard()
+                let rs = UIStackView()
+                rs.axis = .vertical
+                rs.spacing = 6
+                rs.translatesAutoresizingMaskIntoConstraints = false
+                let handle = r["handle"] as? String ?? ""
+                let author = r["author"] as? String ?? handle
+                let stars = String(repeating: "★", count: r["rating"] as? Int ?? 5)
+                rs.addArrangedSubview(makeLabel("\(author) (@\(handle)) · \(stars)", size: 14, weight: .bold, color: ThemeSpec.accent))
+                rs.addArrangedSubview(makeLabel(r["text"] as? String ?? "", size: 14))
+                rc.addSubview(rs)
+                rc.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(reviewProfileTapped(_:))))
+                rc.accessibilityValue = handle
+                NSLayoutConstraint.activate([
+                    rs.topAnchor.constraint(equalTo: rc.topAnchor, constant: 14),
+                    rs.leadingAnchor.constraint(equalTo: rc.leadingAnchor, constant: 14),
+                    rs.trailingAnchor.constraint(equalTo: rc.trailingAnchor, constant: -14),
+                    rs.bottomAnchor.constraint(equalTo: rc.bottomAnchor, constant: -14)
+                ])
+                tabHost.addArrangedSubview(rc)
+            }
+        }
+    }
+
+    @objc private func reviewProfileTapped(_ gr: UITapGestureRecognizer) {
+        guard let h = gr.view?.accessibilityValue, !h.isEmpty else { return }
+        present(UINavigationController(rootViewController: ProfileSheetVC(handle: h)), animated: true)
+    }
+
+    private func promptReview() {
+        Task {
+            guard await API.shared.loggedIn() else {
+                showError(APIError("Войдите в профиль, чтобы оставить отзыв"))
+                return
+            }
+            let alert = UIAlertController(title: "Отзыв (\(pickedStars) ★)", message: "Поделитесь впечатлением о сборке", preferredStyle: .alert)
+            alert.addTextField { $0.placeholder = "Текст отзыва (от 2 символов)" }
+            alert.addAction(UIAlertAction(title: "Опубликовать", style: .default) { _ in
+                let txt = (alert.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard txt.count >= 2 else { self.showError(APIError("Напишите хотя бы пару слов")); return }
+                Task {
+                    do {
+                        let id = self.app["id"] as? String ?? ""
+                        let res = try await API.shared.call("/api/store", ["action": "review", "appId": id, "rating": self.pickedStars, "text": txt])
+                        self.reviews = res["reviews"] as? [Object] ?? []
+                        self.seg.setTitle("Отзывы (\(self.reviews.count))", forSegmentAt: 1)
+                        self.renderTab()
+                        self.showToast("Отзыв сохранён")
+                    } catch { self.showError(error) }
+                }
+            })
+            alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+            present(alert, animated: true)
+        }
+    }
+
+    private func renderChangelog() {
+        for rel in app["changelog"] as? [Object] ?? [] {
+            let c = makeCard()
+            let st = UIStackView()
+            st.axis = .vertical
+            st.spacing = 6
+            st.translatesAutoresizingMaskIntoConstraints = false
+            st.addArrangedSubview(makeLabel("\(rel["tag"] as? String ?? "") · \(rel["date"] as? String ?? "")", size: 16, weight: .bold, color: ThemeSpec.accent))
+            for item in rel["items"] as? [String] ?? [] {
+                st.addArrangedSubview(makeLabel("• " + item, size: 13.5, color: ThemeSpec.muted))
+            }
+            c.addSubview(st)
+            NSLayoutConstraint.activate([
+                st.topAnchor.constraint(equalTo: c.topAnchor, constant: 14),
+                st.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 14),
+                st.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -14),
+                st.bottomAnchor.constraint(equalTo: c.bottomAnchor, constant: -14)
+            ])
+            tabHost.addArrangedSubview(c)
+        }
+    }
+
+    private func confirmDownload() {
+        let alert = UIAlertController(title: "Файл для Android", message: "На iPhone нельзя запустить APK. HerStore скачает файл, проверит SHA-256 и откроет «Поделиться» (AirDrop / Файлы).", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Скачать", style: .default) { _ in self.startDownload() })
+        alert.addAction(UIAlertAction(title: "Отмена", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func startDownload() {
+        Task {
+            do {
+                let expected = (app["sha256"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard expected.range(of: "^[a-fA-F0-9]{64}$", options: .regularExpression) != nil,
+                      let url = URL(string: app["apkUrl"] as? String ?? ""), url.scheme == "https" else {
+                    throw APIError("Нет контрольной суммы издателя")
+                }
+                progressWrap.isHidden = false
+                progressBar.progress = 0
+                progressLabel.text = "Подключение…"
+                defer { progressWrap.isHidden = true }
+
+                let tempFile = try await downloadWithProgress(url: url)
+                progressLabel.text = "Проверка SHA-256…"
+                let actual = try await Task.detached { () throws -> String in
+                    let fh = try FileHandle(forReadingFrom: tempFile)
+                    defer { try? fh.close() }
+                    var hasher = SHA256()
+                    while let chunk = try fh.read(upToCount: 65536), !chunk.isEmpty { hasher.update(data: chunk) }
+                    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                }.value
+                guard actual == expected.lowercased() else {
+                    try? FileManager.default.removeItem(at: tempFile)
+                    throw APIError("SHA-256 не совпал. Файл отклонён.")
+                }
+                let dest = FileManager.default.temporaryDirectory.appendingPathComponent((app["id"] as? String ?? "app") + ".apk")
+                try? FileManager.default.removeItem(at: dest)
+                try FileManager.default.moveItem(at: tempFile, to: dest)
+                let share = UIActivityViewController(activityItems: [dest], applicationActivities: nil)
+                share.popoverPresentationController?.sourceView = view
+                present(share, animated: true)
+            } catch { showError(error) }
+        }
+    }
+
+    private func downloadWithProgress(url: URL) async throws -> URL {
+        try await withCheckedThrowingContinuation { cont in
+            let helper = ApkDownloadHelper(
+                onProgress: { [weak self] written, expected in
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        if expected > 0 {
+                            self.progressBar.progress = Float(written) / Float(expected)
+                            self.progressLabel.text = String(format: "Загружено %.1f / %.1f МБ", Double(written) / 1048576.0, Double(expected) / 1048576.0)
+                        } else {
+                            self.progressLabel.text = String(format: "Загружено %.1f МБ", Double(written) / 1048576.0)
+                        }
+                    }
+                },
+                onDone: { [weak self] result in
+                    self?.dlHelper = nil
+                    cont.resume(with: result)
+                }
+            )
+            self.dlHelper = helper
+            helper.start(url: url)
+        }
+    }
+}
+
+final class ApkDownloadHelper: NSObject, URLSessionDownloadDelegate {
+    private let onProgress: (Int64, Int64) -> Void
+    private let onDone: (Result<URL, Error>) -> Void
+    private var session: URLSession?
+    private var finished = false
+
+    init(onProgress: @escaping (Int64, Int64) -> Void, onDone: @escaping (Result<URL, Error>) -> Void) {
+        self.onProgress = onProgress
+        self.onDone = onDone
+    }
+
+    func start(url: URL) {
+        let s = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        self.session = s
+        s.downloadTask(with: url).resume()
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        onProgress(totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let kept = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".part")
+        do {
+            try FileManager.default.copyItem(at: location, to: kept)
+            finished = true
+            session.finishTasksAndInvalidate()
+            onDone(.success(kept))
+        } catch {
+            finished = true
+            session.finishTasksAndInvalidate()
+            onDone(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard !finished, let err = error else { return }
+        finished = true
+        session.finishTasksAndInvalidate()
+        onDone(.failure(err))
     }
 }
