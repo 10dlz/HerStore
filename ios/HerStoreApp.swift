@@ -64,22 +64,49 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
-class StoreTabs: UITabBarController {
+class StoreTabs: UITabBarController, UINavigationControllerDelegate {
     private let badgesVC = BadgesView()
     private let inboxNav = UINavigationController(rootViewController: InboxView())
+    private var dockBar: LiquidGlassDockBar!
+    private var navs: [UINavigationController] = []
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        tabBar.isHidden = true
+
         let catalog = UINavigationController(rootViewController: CatalogView())
         let badges = UINavigationController(rootViewController: badgesVC)
         let account = UINavigationController(rootViewController: AccountView())
+        navs = [catalog, badges, inboxNav, account]
+        for nav in navs {
+            nav.delegate = self
+            nav.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 80, right: 0)
+        }
 
-        catalog.tabBarItem = UITabBarItem(title: "Каталог", image: UIImage(systemName: "square.grid.2x2.fill"), tag: 0)
-        badges.tabBarItem = UITabBarItem(title: "Коды", image: UIImage(systemName: "sparkles"), tag: 1)
-        inboxNav.tabBarItem = UITabBarItem(title: "Чаты", image: UIImage(systemName: "bubble.left.and.bubble.right.fill"), tag: 2)
-        account.tabBarItem = UITabBarItem(title: "Профиль", image: UIImage(systemName: "person.crop.circle"), tag: 3)
+        viewControllers = navs
 
-        viewControllers = [catalog, badges, inboxNav, account]
+        dockBar = LiquidGlassDockBar(items: [
+            LiquidGlassDockBar.Item(title: "Каталог", symbol: "square.grid.2x2.fill", hasBadge: false),
+            LiquidGlassDockBar.Item(title: "Коды", symbol: "sparkles", hasBadge: false),
+            LiquidGlassDockBar.Item(title: "Чаты", symbol: "bubble.left.and.bubble.right.fill", hasBadge: true),
+            LiquidGlassDockBar.Item(title: "Профиль", symbol: "person.crop.circle", hasBadge: false)
+        ]) { [weak self] idx in
+            guard let self = self else { return }
+            if self.selectedIndex == idx {
+                self.navs[idx].popToRootViewController(animated: true)
+            } else {
+                self.selectedIndex = idx
+            }
+        }
+        dockBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(dockBar)
+        NSLayoutConstraint.activate([
+            dockBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 18),
+            dockBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -18),
+            dockBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -10),
+            dockBar.heightAnchor.constraint(equalToConstant: 62)
+        ])
+
         NotificationCenter.default.addObserver(self, selector: #selector(onUnread(_:)), name: .herstoreUnreadChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(onTheme), name: .herstoreThemeChanged, object: nil)
         onTheme()
@@ -87,18 +114,26 @@ class StoreTabs: UITabBarController {
 
     func openRedeem(code: String) {
         selectedIndex = 1
+        dockBar.setSelectedIndex(1, animated: true)
         badgesVC.loadViewIfNeeded()
         badgesVC.inspectRedeem(code: code)
     }
 
+    func navigationController(_ navigationController: UINavigationController, willShow viewController: UIViewController, animated: Bool) {
+        dockBar.isHidden = viewController.hidesBottomBarWhenPushed
+    }
+
+    func navigationController(_ navigationController: UINavigationController, didShow viewController: UIViewController, animated: Bool) {
+        dockBar.isHidden = viewController.hidesBottomBarWhenPushed
+    }
+
     @objc private func onUnread(_ note: Notification) {
         let count = note.userInfo?["count"] as? Int ?? 0
-        inboxNav.tabBarItem.badgeValue = count > 0 ? (count > 99 ? "99+" : "\(count)") : nil
+        dockBar.setUnreadCount(count)
     }
 
     @objc private func onTheme() {
-        tabBar.tintColor = ThemeSpec.accent
-        tabBar.backgroundColor = ThemeSpec.surface
+        dockBar.refreshColors()
     }
 }
 

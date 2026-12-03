@@ -4,7 +4,7 @@ import CryptoKit
 
 typealias Object = [String: Any]
 let home = "https://herstore.pages.dev"
-let appVersion = "2.1.0"
+let appVersion = "2.1.1"
 
 enum Vault {
     static func read(_ key: String) -> Object {

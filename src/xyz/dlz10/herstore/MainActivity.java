@@ -46,7 +46,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
-    static final String VERSION_NAME = "2.1.0";
+    static final String VERSION_NAME = "2.1.1";
     static final String[] CAT_AVATARS = {
             "assets/cats/kitty_h_lavender.webp",
             "assets/cats/kitty_h_dark.webp",
@@ -61,9 +61,11 @@ public class MainActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newFixedThreadPool(4);
 
-    private LinearLayout shell, content, nav, listHost;
+    private FrameLayout rootOverlay;
+    private LinearLayout shell, content, listHost;
+    private LiquidGlassDock dock;
     private ScrollView scroll;
-    private TextView navUnreadBadge;
+    private String dockThemeKey = "";
 
     private JSONArray apps = new JSONArray();
     private JSONObject nativeInfo = new JSONObject();
@@ -129,10 +131,7 @@ public class MainActivity extends Activity {
 
     void setUnreadCount(int count) {
         unreadCount = Math.max(0, count);
-        if (navUnreadBadge != null) {
-            navUnreadBadge.setVisibility(unreadCount > 0 ? View.VISIBLE : View.GONE);
-            navUnreadBadge.setText(unreadCount > 99 ? "99+" : String.valueOf(unreadCount));
-        }
+        if (dock != null) dock.setUnreadCount(unreadCount);
     }
 
     void notice(String message) {
@@ -190,33 +189,88 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void ensureRootShell(boolean rebuildDock, int initialTabIndex) {
+        ThemePalette t = theme;
+        String key = t.seed + ":" + t.mode + ":" + t.dark;
+        if (rootOverlay == null || !key.equals(dockThemeKey)) {
+            dockThemeKey = key;
+            rootOverlay = new FrameLayout(this);
+            rootOverlay.setBackgroundColor(t.background);
+            rootOverlay.setClipChildren(false);
+            rootOverlay.setClipToPadding(false);
+
+            shell = UiKit.col(this);
+            shell.setBackgroundColor(t.background);
+            rootOverlay.addView(shell, new FrameLayout.LayoutParams(-1, -1));
+
+            LiquidGlassDock.TabSpec[] specs = new LiquidGlassDock.TabSpec[]{
+                    new LiquidGlassDock.TabSpec("catalog", "store", "Каталог", false),
+                    new LiquidGlassDock.TabSpec("badges", "sparkles", "Коды", false),
+                    new LiquidGlassDock.TabSpec("inbox", "chat", "Чаты", true),
+                    new LiquidGlassDock.TabSpec("account", "person", "Профиль", false)
+            };
+            dock = new LiquidGlassDock(this, t, specs, initialTabIndex, unreadCount, idx -> {
+                if (idx == 0) {
+                    if ("catalog".equals(page) && scroll != null) scroll.smoothScrollTo(0, 0);
+                    else showCatalog();
+                } else if (idx == 1) {
+                    if (!"badges".equals(page)) showBadgesTab();
+                } else if (idx == 2) {
+                    if (!"inbox".equals(page)) chat.showInbox();
+                } else {
+                    if (!"account".equals(page)) showAccount();
+                }
+            });
+            FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            int mh = ThemePalette.dp(this, 18);
+            dlp.setMargins(mh, ThemePalette.dp(this, 10), mh, ThemePalette.dp(this, 12));
+            rootOverlay.addView(dock, dlp);
+
+            setContentView(rootOverlay);
+            rootOverlay.setOnApplyWindowInsetsListener((view, insets) -> {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars());
+                    android.graphics.Insets ime = insets.getInsets(android.view.WindowInsets.Type.ime());
+                    view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+                } else {
+                    view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                            insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+                }
+                return insets;
+            });
+            rootOverlay.requestApplyInsets();
+        } else {
+            shell.removeAllViews();
+        }
+    }
+
+    private int tabIndexFor(String pageName) {
+        if ("badges".equals(pageName)) return 1;
+        if ("inbox".equals(pageName)) return 2;
+        if ("account".equals(pageName)) return 3;
+        return 0;
+    }
+
     void buildRawShell(String pageName) {
         epoch++;
         page = pageName;
-        ThemePalette t = theme;
-        shell = UiKit.col(this);
-        shell.setBackgroundColor(t.background);
-        setContentView(shell);
-        shell.setOnApplyWindowInsetsListener((view, insets) -> {
-            if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars());
-                android.graphics.Insets ime = insets.getInsets(android.view.WindowInsets.Type.ime());
-                view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
-            } else {
-                view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
-            }
-            return insets;
-        });
-        shell.requestApplyInsets();
-        nav = null;
-        navUnreadBadge = null;
+        ensureRootShell(false, tabIndexFor(pageName));
+        if (dock != null) dock.setVisibility(View.GONE);
         scroll = null;
         content = null;
     }
 
     void buildFrame(String pageName, String heading, boolean showTabs, boolean showBackToCatalog) {
-        buildRawShell(pageName);
+        epoch++;
+        page = pageName;
+        ensureRootShell(false, tabIndexFor(pageName));
+        if (dock != null) {
+            dock.setVisibility(showTabs ? View.VISIBLE : View.GONE);
+            if (showTabs) {
+                dock.setUnreadCount(unreadCount);
+                dock.setActiveTab(tabIndexFor(pageName), true);
+            }
+        }
         ThemePalette t = theme;
 
         // Top App Bar
@@ -265,58 +319,12 @@ public class MainActivity extends Activity {
 
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
         content = UiKit.col(this);
-        content.setPadding(ThemePalette.dp(this, 16), ThemePalette.dp(this, 4), ThemePalette.dp(this, 16), ThemePalette.dp(this, 20));
+        int bottomPad = showTabs ? ThemePalette.dp(this, 98) : ThemePalette.dp(this, 20);
+        content.setPadding(ThemePalette.dp(this, 16), ThemePalette.dp(this, 4), ThemePalette.dp(this, 16), bottomPad);
         scroll.addView(content);
         shell.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        if (showTabs) {
-            View div = new View(this);
-            div.setBackgroundColor(t.outline);
-            shell.addView(div, new LinearLayout.LayoutParams(-1, 1));
-
-            nav = UiKit.row(this);
-            nav.setBackgroundColor(t.surface);
-            nav.setPadding(ThemePalette.dp(this, 6), ThemePalette.dp(this, 6), ThemePalette.dp(this, 6), ThemePalette.dp(this, 8));
-            addTab("catalog", "store", "Каталог", this::showCatalog, false);
-            addTab("badges", "sparkles", "Коды", this::showBadgesTab, false);
-            addTab("inbox", "chat", "Чаты", () -> chat.showInbox(), true);
-            addTab("account", "person", "Профиль", this::showAccount, false);
-            shell.addView(nav);
-        }
-    }
-
-    private void addTab(String tabId, String icon, String title, Runnable action, boolean withBadge) {
-        ThemePalette t = theme;
-        boolean active = tabId.equals(page) || ("detail".equals(page) && "catalog".equals(tabId));
-        LinearLayout item = UiKit.col(this);
-        item.setGravity(Gravity.CENTER);
-        item.setBackground(t.ripple(this, 0, 0, 0, 18));
-        item.setPadding(0, ThemePalette.dp(this, 4), 0, ThemePalette.dp(this, 4));
-
-        FrameLayout pillWrap = new FrameLayout(this);
-        if (active) pillWrap.setBackground(t.rounded(this, t.container, 16));
-        int icSz = ThemePalette.dp(this, 20);
-        FrameLayout.LayoutParams icLp = new FrameLayout.LayoutParams(icSz, icSz, Gravity.CENTER);
-        pillWrap.addView(new Glyph(this, icon, active ? t.onContainer : t.muted), icLp);
-
-        if (withBadge) {
-            TextView badge = UiKit.label(this, unreadCount > 99 ? "99+" : String.valueOf(unreadCount), 10, 0xFFFFFFFF, true);
-            badge.setBackground(t.rounded(this, t.danger, 10));
-            badge.setPadding(ThemePalette.dp(this, 5), ThemePalette.dp(this, 1), ThemePalette.dp(this, 5), ThemePalette.dp(this, 1));
-            badge.setVisibility(unreadCount > 0 ? View.VISIBLE : View.GONE);
-            FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-            bLp.setMargins(0, 0, ThemePalette.dp(this, 4), 0);
-            pillWrap.addView(badge, bLp);
-            navUnreadBadge = badge;
-        }
-
-        item.addView(pillWrap, new LinearLayout.LayoutParams(ThemePalette.dp(this, 56), ThemePalette.dp(this, 30)));
-        TextView lbl = UiKit.label(this, title, 11.5f, active ? t.ink : t.muted, active);
-        lbl.setPadding(0, ThemePalette.dp(this, 3), 0, 0);
-        item.addView(lbl);
-        item.setOnClickListener(v -> action.run());
-        nav.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
     }
 
     private void startCatalogHome() {
